@@ -7,7 +7,8 @@ import plotly.graph_objects as go
 from dash import Dash, Input, Output, State, dash_table, dcc, html
 
 from database_insights import get_figures
-from recommendations import KEY_COLUMNS, get_recommendations
+from recommendations import KEY_COLUMNS, get_recommendations, prepare_goodreads
+from taste_comparison import compare_goodreads_to_top_20
 
 # ---------------------------------------------------------------------------
 # Theme: walnut brown, mustard yellow and library green on a pale sage page
@@ -281,7 +282,70 @@ def render_page(pathname, stored):
                 *[dcc.Graph(figure=style_figure(fig)) for fig in figures],
             ]
         )
+    
+    if pathname == "/book-taste-comparison":
+        if not stored:
+            return html.Div(
+                [
+                    html.H2(PAGES[pathname]),
+                    html.P("Upload your Goodreads CSV above to compare against the top 20 books."),
+                ]
+            )
+        try:
+            original = pd.read_json(io.StringIO(stored["df"]), orient="split")
+            prepared_gr = prepare_goodreads(original)
+            result = compare_goodreads_to_top_20(prepared_gr)
+        except Exception as e:
+            return html.Div(
+                [html.H2(PAGES[pathname]), html.Div(f"Something went wrong: {e}", className="error")]
+            )
 
+        period_label = (
+            f"{result['month']}/{result['year']}"
+            if result["year"] and result["month"]
+            else "latest available month"
+        )
+
+        summary_box = html.Div(
+            className="profile",
+            children=[
+                html.P(
+                    f"Matched {result['overlap_count']} of {result['top_20_total']} top Seattle library books "
+                    f"({period_label})."
+                ),
+            ],
+        )
+
+        matched_df = result["matched_books"]
+        if matched_df.empty:
+            matched_section = html.P("No matches found between your rated books and the top 20.")
+        else:
+            matched_section = dash_table.DataTable(
+                data=matched_df.to_dict("records"),
+                columns=[{"name": c, "id": c} for c in matched_df.columns],
+                page_size=10,
+                **TABLE_STYLE,
+            )
+
+        top_20_df = result["top_20_table"].astype({"in_user_goodreads": str})
+
+        return html.Div(
+            [
+                html.H2(PAGES[pathname]),
+                html.H3("Match summary"),
+                summary_box,
+                html.H3("Matched books"),
+                matched_section,
+                html.H3("Top 20 Seattle library books"),
+                dash_table.DataTable(
+                    data=top_20_df.to_dict("records"),
+                    columns=[{"name": c, "id": c} for c in top_20_df.columns],
+                    page_size=20,
+                    **TABLE_STYLE,
+                ),
+            ]
+        )
+    
     if pathname == "/book-recommendations":
         if not stored:
             return html.Div(
