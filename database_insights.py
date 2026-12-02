@@ -18,15 +18,11 @@ TARGET_BOOKS = [
     "Charlotte's Web",
     "Dune",
     "Harry Potter and the Sorcerer's Stone",
-    "Matilda",
     "Pride and Prejudice",
-    "The Cat in the Hat",
-    "The Giver",
     "The Great Gatsby",
     "The Hobbit",
     "The Hunger Games",
     "To Kill a Mockingbird",
-    "The Very Hungry Caterpillar",
     "Twilight",
 ]
 
@@ -57,15 +53,11 @@ POPULAR_BOOK_WHERE_CLAUSES = [
     "LOWER(title) LIKE '%charlotte%web%'",
     "LOWER(title) LIKE '%dune%'",
     "LOWER(title) LIKE '%sorcerer%stone%'",
-    "LOWER(title) LIKE '%matilda%'",
     "LOWER(title) LIKE '%pride and prejudice%'",
-    "LOWER(title) LIKE '%cat in the hat%'",
-    "LOWER(title) LIKE '%the giver%'",
     "LOWER(title) LIKE '%great gatsby%'",
     "LOWER(title) LIKE '%the hobbit%'",
     "LOWER(title) LIKE '%hunger games%'",
     "LOWER(title) LIKE '%kill a mockingbird%'",
-    "LOWER(title) LIKE '%very hungry caterpillar%'",
     "LOWER(title) LIKE '%twilight%'",
 ]
 
