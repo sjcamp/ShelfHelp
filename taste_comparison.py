@@ -2,7 +2,7 @@ import pandas as pd
 import re
 import unicodedata
 from database_insights import query_spl
-from recommendations import MIN_RATING, clean_isbn, prepare_goodreads
+from recommendations import clean_isbn
 
 #defines list of materials considered books (does not include movies, songs, headphones, laptops, etc)
 book_materials = ('BOOK','Audiobook','AUDIOBOOK','BOOK, ER','EBOOK','Ebook','ER, REGPRINT',
@@ -116,7 +116,7 @@ def get_top_20_books():
 def compare_goodreads_to_top_20(
     goodreads_df: pd.DataFrame,
     top_20_df: pd.DataFrame | None = None,
-    min_rating: float = MIN_RATING,
+    min_rating: float = 0,
 ) -> dict:
     """
     Compare a user's Goodreads library against the Top 20 Seattle library books
