@@ -1,13 +1,28 @@
 import base64
+import hashlib
 import io
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
 from urllib.parse import quote
 
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, State, dash_table, dcc, html
+from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html
+from dash.exceptions import PreventUpdate
 
+import database_insights as di
 from database_insights import get_figures
-from recommendations import KEY_COLUMNS, get_recommendations, prepare_goodreads
+from recommendations import (
+    KEY_COLUMNS,
+    get_latest_month,
+    match_library,
+    prepare_goodreads,
+    recommend_books,
+)
 from taste_comparison import compare_goodreads_to_top_20
 
 # ---------------------------------------------------------------------------
@@ -114,6 +129,30 @@ app.index_string = (
         .text-link { color: var(--green); font-weight: 700; }
         .error { color: #9B2C1F; font-weight: 700; }
         .profile p { margin: 4px 0; max-width: 75ch; }
+
+        .job-status { margin: -10px 0 22px; font-size: 0.9rem; color: var(--bark); }
+        .job-status .job-item { display: inline-block; margin-right: 18px; }
+        .status {
+            display: flex;
+            align-items: flex-start;
+            gap: 14px;
+            padding: 16px 18px;
+            background: var(--paper);
+            border-left: 5px solid var(--mustard);
+            border-radius: 4px;
+        }
+        .spinner {
+            flex: none;
+            width: 22px;
+            height: 22px;
+            margin-top: 2px;
+            border: 3px solid var(--green-tint);
+            border-top-color: var(--green);
+            border-radius: 50%;
+            animation: spin 0.9s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
     </style>
 </head>
 <body>
@@ -174,7 +213,257 @@ def style_figure(fig):
         trace.update(line=dict(color=color))
         if getattr(trace, "fillcolor", None) is not None or trace.fill:
             trace.update(fillcolor=color)
+        if "markers" in (getattr(trace, "mode", None) or ""):
+            trace.update(marker=dict(color=color))
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Speed: do the slow work in the background, as soon as possible
+#
+#   * Database Insights doesn't depend on your upload, so it starts loading when the
+#     app starts. Its queries run side by side instead of one after another, and the
+#     raw results are saved to disk for a day (.insights-cache folder).
+#   * Book Recommendations starts the moment a file is uploaded (not when you open
+#     the tab), and only looks up your MAX_PROFILE_BOOKS highest-rated books.
+#   * Pages show progress and fill in by themselves when ready, so there is no need
+#     to click between tabs to get anything to load.
+#
+# database_insights.py, recommendations.py and taste_comparison.py are not modified.
+# ---------------------------------------------------------------------------
+MAX_PROFILE_BOOKS = 20          # how many of your highest-rated books are looked up
+POPULAR_START_YEAR = 2023       # first year of the "popular books" chart
+CACHE_TTL_SECONDS = 24 * 60 * 60
+JOB_ATTEMPTS = 3                # a failed job is retried (finished lookups are cached)
+POLL_MS = 2000                  # how often the page checks on the background jobs
+INSIGHTS_CACHE_DIR = Path(__file__).parent / ".insights-cache"
+
+API_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="shelfhelp-api")
+
+# A free Socrata app token (set SOCRATA_APP_TOKEN) avoids the throttling anonymous
+# requests get when several queries run at once.
+if os.environ.get("SOCRATA_APP_TOKEN") and hasattr(di, "_SESSION"):
+    di._SESSION.headers["X-App-Token"] = os.environ["SOCRATA_APP_TOKEN"]
+
+
+def disk_cached(name, fn):
+    """Call fn(), saving the DataFrame it returns to disk for a day."""
+    path = INSIGHTS_CACHE_DIR / f"{name}.pkl"
+    if path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL_SECONDS:
+        try:
+            return pd.read_pickle(path)
+        except Exception:
+            pass  # unreadable cache file: just recompute
+    start = time.time()
+    result = fn()
+    print(f"[ShelfHelp] {name}: {time.time() - start:.1f}s")
+    try:
+        INSIGHTS_CACHE_DIR.mkdir(exist_ok=True)
+        result.to_pickle(path)
+    except Exception:
+        pass  # caching is best-effort
+    return result
+
+
+# --- Database Insights: the two big queries, saved to disk and run in parallel ---
+_original_medium_trends = di.get_medium_trends
+_original_popular_trends = di.get_popular_book_trends
+_popular_futures = {}
+_popular_lock = threading.Lock()
+
+
+def _popular_year(year):
+    """Start (or reuse) the popular-books query for one year, running in the background."""
+    with _popular_lock:
+        future = _popular_futures.get(year)
+        if future is None or (future.done() and future.exception() is not None):
+            future = API_POOL.submit(
+                disk_cached,
+                f"popular_books_{year}",
+                lambda: _original_popular_trends(start_year=year, end_year=year),
+            )
+            _popular_futures[year] = future
+        return future
+
+
+def fast_medium_trends():
+    return disk_cached("medium_trends", _original_medium_trends)
+
+
+def fast_popular_trends(start_year=POPULAR_START_YEAR, end_year=None):
+    """Same result as get_popular_book_trends, but each year is queried in parallel."""
+    if end_year is None:
+        end_year = 2026
+    frames = [_popular_year(y).result() for y in range(start_year, end_year + 1)]
+    frames = [f for f in frames if not f.empty]
+    if not frames:
+        return pd.DataFrame(columns=["canonical_book", "date", "monthly_checkouts"])
+    return (
+        pd.concat(frames, ignore_index=True)
+        .sort_values(["canonical_book", "date"])
+        .reset_index(drop=True)
+    )
+
+
+# get_figures() looks these up by name when it runs, so it picks up the faster versions
+di.get_medium_trends = fast_medium_trends
+di.get_popular_book_trends = fast_popular_trends
+
+
+def compute_insights(set_stage):
+    set_stage("Loading checkout history and popular-book trends")
+    for year in range(POPULAR_START_YEAR, date.today().year + 1):
+        _popular_year(year)  # start these now, alongside the main checkout query
+    return [style_figure(fig) for fig in get_figures()]
+
+
+# --- Book Recommendations: look up your top-rated books, then search for matches ---
+def compute_recommendations(df_json, set_stage):
+    original = pd.read_json(io.StringIO(df_json), orient="split")
+    prepared = prepare_goodreads(original)
+    top_rated = (
+        prepared.sort_values("My Rating", ascending=False, kind="stable")
+        .head(MAX_PROFILE_BOOKS)
+        .reset_index(drop=True)
+    )
+
+    latest = API_POOL.submit(get_latest_month)  # runs while the ISBN lookups run
+    set_stage(f"Matching your {len(top_rated)} highest-rated books to the Seattle library")
+    matched = match_library(top_rated)
+
+    set_stage("Finding books you might like")
+    recs, profile = recommend_books(matched, original, latest_year=latest.result()[0])
+    return matched, recs, profile
+
+
+# --- Book Taste Comparison: same comparison as before, now started on upload and timed ---
+def compute_taste_comparison(df_json, set_stage):
+    set_stage("Comparing your books to this month's top 20")
+    original = pd.read_json(io.StringIO(df_json), orient="split")
+    return compare_goodreads_to_top_20(prepare_goodreads(original))
+
+
+# --- Tiny background-job manager ---
+class Job:
+    def __init__(self, stage):
+        self.status = "running"   # running, done or error
+        self.stage = stage
+        self.result = None
+        self.error = None
+        self.started = time.time()
+        self.finished = None
+
+    def set_stage(self, text):
+        self.stage = text
+
+    @property
+    def elapsed(self):
+        return int((self.finished or time.time()) - self.started)
+
+
+JOBS = {}
+_jobs_lock = threading.Lock()
+
+
+def _run_job(name, job, fn):
+    for attempt in range(1, JOB_ATTEMPTS + 1):
+        try:
+            job.result = fn(job.set_stage)
+            job.status = "done"
+            break
+        except Exception as e:
+            job.error = f"{type(e).__name__}: {e}"
+            print(f"[ShelfHelp] {name} failed (attempt {attempt}/{JOB_ATTEMPTS}): {job.error}")
+            if attempt < JOB_ATTEMPTS:
+                job.set_stage(f"Retrying after an error (attempt {attempt + 1} of {JOB_ATTEMPTS})")
+                time.sleep(3 * attempt)
+            else:
+                job.status = "error"
+    job.finished = time.time()
+    print(f"[ShelfHelp] {name}: {job.status} after {job.elapsed}s")
+
+
+def ensure_job(name, fn, stage, retry_failed=False):
+    """Start the job if it hasn't been started yet (safe to call as often as you like)."""
+    with _jobs_lock:
+        job = JOBS.get(name)
+        if job is not None and not (job.status == "error" and retry_failed):
+            return job
+        job = Job(stage)
+        JOBS[name] = job
+    threading.Thread(target=_run_job, args=(name, job, fn), daemon=True).start()
+    return job
+
+
+def ensure_insights_job(retry_failed=False):
+    return ensure_job("insights", compute_insights, "Loading Seattle checkout data", retry_failed)
+
+
+def upload_hash(stored):
+    return hashlib.md5(stored["df"].encode()).hexdigest()
+
+
+def recs_job_name(stored):
+    return "recs:" + upload_hash(stored)
+
+
+def ensure_recs_job(stored, retry_failed=False):
+    if not stored:
+        return None
+    df_json = stored["df"]
+    return ensure_job(
+        recs_job_name(stored),
+        lambda set_stage: compute_recommendations(df_json, set_stage),
+        "Matching your books to the Seattle library",
+        retry_failed,
+    )
+
+
+def ensure_taste_job(stored, retry_failed=False):
+    if not stored:
+        return None
+    df_json = stored["df"]
+    return ensure_job(
+        "taste:" + upload_hash(stored),
+        lambda set_stage: compute_taste_comparison(df_json, set_stage),
+        "Comparing your books to this month's top 20",
+        retry_failed,
+    )
+
+
+def format_seconds(job):
+    return "under a second" if job.elapsed < 1 else f"{job.elapsed} seconds"
+
+
+def prewarm():
+    """Start loading everything that doesn't depend on an upload."""
+    ensure_insights_job()
+    API_POOL.submit(lambda: get_latest_month())  # saved to disk, so the recommendations start faster
+
+
+def loading_box(job, what):
+    return html.Div(
+        className="status",
+        children=[
+            html.Span(className="spinner"),
+            html.Div(
+                [
+                    html.B(f"{what} is loading. "),
+                    f"{job.stage} ({job.elapsed}s)",
+                    html.Br(),
+                    "This page fills in by itself when it's ready, so you can keep using the other tabs.",
+                ]
+            ),
+        ],
+    )
+
+
+def _trigger():
+    """Which input fired the current callback (None for the first page load)."""
+    try:
+        return ctx.triggered_id
+    except Exception:
+        return None
 
 
 PAGES = {
@@ -188,6 +477,7 @@ app.layout = html.Div(
     children=[
         dcc.Location(id="url"),
         dcc.Store(id="data-store", storage_type="session"),
+        dcc.Interval(id="poll", interval=POLL_MS),
         html.Header(
             className="site-header",
             children=html.Div(
@@ -209,6 +499,7 @@ app.layout = html.Div(
                     multiple=False,
                 ),
                 html.Div(id="file-info"),
+                html.Div(id="job-status", className="job-status"),
                 html.Nav(
                     className="nav",
                     children=[
@@ -216,7 +507,7 @@ app.layout = html.Div(
                         for path, name in PAGES.items()
                     ],
                 ),
-                dcc.Loading(html.Div(id="page-content"), type="default", color=GREEN),
+                dcc.Loading(html.Div(id="page-content"), type="default", color=GREEN, delay_show=600),
             ],
         ),
     ],
@@ -241,6 +532,8 @@ def highlight_nav(pathname):
 def handle_upload(contents, filename, stored):
     if contents is None:
         if stored:
+            ensure_recs_job(stored)
+            ensure_taste_job(stored)
             return stored, f"{stored['filename']}: {stored['rows']} rows, {stored['cols']} columns"
         return None, "No file uploaded yet."
 
@@ -257,32 +550,79 @@ def handle_upload(contents, filename, stored):
         "cols": len(df.columns),
         "df": df.to_json(orient="split"),
     }
+    ensure_recs_job(data)  # start these right away, in the background
+    ensure_taste_job(data)
     return data, f"{filename}: {len(df)} rows, {len(df.columns)} columns"
+
+
+@app.callback(
+    Output("job-status", "children"),
+    Output("poll", "disabled"),
+    Input("poll", "n_intervals"),
+    Input("data-store", "data"),
+    Input("url", "pathname"),
+)
+def update_status(_n, stored, _pathname):
+    """Progress line under the upload box, and stop polling once everything has finished."""
+    jobs = [("Database Insights", ensure_insights_job())]
+    if stored:
+        jobs.append(("Book Taste Comparison", ensure_taste_job(stored)))
+        jobs.append(("Book Recommendations", ensure_recs_job(stored)))
+
+    items = []
+    for name, job in jobs:
+        if job.status == "done":
+            text = f"ready ({job.elapsed}s)"
+        elif job.status == "error":
+            text = "could not load"
+        else:
+            text = f"{job.stage}… ({job.elapsed}s)"
+        if items:
+            items.append(" · ")
+        items.append(html.Span([html.B(f"{name}: "), text], className="job-item"))
+
+    still_running = any(job.status == "running" for _, job in jobs)
+    return items, not still_running
+
+
+POLLED_PAGES = ("/database-insights", "/book-taste-comparison", "/book-recommendations")
 
 
 @app.callback(
     Output("page-content", "children"),
     Input("url", "pathname"),
     Input("data-store", "data"),
+    Input("poll", "n_intervals"),
 )
-def render_page(pathname, stored):
+def render_page(pathname, stored, _n_intervals):
+    trigger = _trigger()
+    # The poll timer only matters for pages that wait on a background job. Any other page
+    # (like Book Taste Comparison) is left alone instead of being rebuilt every few seconds.
+    if trigger == "poll" and pathname not in POLLED_PAGES:
+        raise PreventUpdate
+
     if pathname == "/database-insights":
-        try:
-            figures = get_figures()
-        except Exception as e:
+        job = ensure_insights_job(retry_failed=trigger != "poll")
+        if job.status == "error":
             return html.Div(
                 [
                     html.H2(PAGES[pathname]),
-                    html.Div(f"Could not load Seattle library data: {e}", className="error"),
+                    html.Div(
+                        f"Could not load Seattle library data: {job.error}. "
+                        "Switch tabs or refresh the page to try again.",
+                        className="error",
+                    ),
                 ]
             )
+        if job.status == "running":
+            return html.Div([html.H2(PAGES[pathname]), loading_box(job, "Database Insights")])
         return html.Div(
             [
                 html.H2(PAGES[pathname]),
-                *[dcc.Graph(figure=style_figure(fig)) for fig in figures],
+                *[dcc.Graph(figure=fig) for fig in job.result],
             ]
         )
-    
+
     if pathname == "/book-taste-comparison":
         if not stored:
             return html.Div(
@@ -291,14 +631,20 @@ def render_page(pathname, stored):
                     html.P("Upload your Goodreads CSV above to compare against the top 20 books."),
                 ]
             )
-        try:
-            original = pd.read_json(io.StringIO(stored["df"]), orient="split")
-            prepared_gr = prepare_goodreads(original)
-            result = compare_goodreads_to_top_20(prepared_gr)
-        except Exception as e:
+        job = ensure_taste_job(stored, retry_failed=trigger != "poll")
+        if job.status == "error":
             return html.Div(
-                [html.H2(PAGES[pathname]), html.Div(f"Something went wrong: {e}", className="error")]
+                [
+                    html.H2(PAGES[pathname]),
+                    html.Div(
+                        f"Something went wrong: {job.error}. Switch tabs or refresh the page to try again.",
+                        className="error",
+                    ),
+                ]
             )
+        if job.status == "running":
+            return html.Div([html.H2(PAGES[pathname]), loading_box(job, "Book Taste Comparison")])
+        result = job.result
 
         period_label = (
             f"{result['month']}/{result['year']}"
@@ -313,6 +659,7 @@ def render_page(pathname, stored):
                     f"Matched {result['overlap_count']} of {result['top_20_total']} top Seattle library books "
                     f"({period_label})."
                 ),
+                html.P(f"Ready in {format_seconds(job)} (counted from when you uploaded your file)."),
             ],
         )
 
@@ -354,13 +701,21 @@ def render_page(pathname, stored):
                     html.P("Upload your Goodreads CSV above to get recommendations."),
                 ]
             )
-        try:
-            original = pd.read_json(io.StringIO(stored["df"]), orient="split")
-            df, recs, profile = get_recommendations(original)
-        except Exception as e:
+        job = ensure_recs_job(stored, retry_failed=trigger != "poll")
+        if job.status == "error":
             return html.Div(
-                [html.H2(PAGES[pathname]), html.Div(f"Something went wrong: {e}", className="error")]
+                [
+                    html.H2(PAGES[pathname]),
+                    html.Div(
+                        f"Something went wrong: {job.error}. Switch tabs or refresh the page to try again.",
+                        className="error",
+                    ),
+                ]
             )
+        if job.status == "running":
+            return html.Div([html.H2(PAGES[pathname]), loading_box(job, "Book Recommendations")])
+
+        df, recs, profile = job.result
 
         # Taste profile summary
         top_subjects = ", ".join(f"{s} ({c})" for s, c in profile["subjects"].most_common(10))
@@ -369,7 +724,10 @@ def render_page(pathname, stored):
         profile_box = html.Div(
             className="profile",
             children=[
-                html.P(f"Built from {profile['n_books']} of your rated books found in the Seattle library data."),
+                html.P(
+                    f"Built from {profile['n_books']} of your {len(df)} highest-rated books "
+                    "found in the Seattle library data."
+                ),
                 html.P([html.B("Top subjects: "), top_subjects or "none found"]),
                 html.P([html.B("Formats: "), formats or "none found"]),
                 html.P([html.B("Publication years: "), years]),
@@ -428,4 +786,9 @@ def render_page(pathname, stored):
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    DEBUG = True
+    # In debug mode Dash starts the app twice (a watcher and the real server); only start
+    # the background loading in the real one.
+    if not DEBUG or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        prewarm()
+    app.run(debug=DEBUG)
