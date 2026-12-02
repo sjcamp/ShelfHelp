@@ -22,7 +22,6 @@ TARGET_BOOKS = [
     "The Great Gatsby",
     "The Hobbit",
     "The Hunger Games",
-    "To Kill a Mockingbird",
     "Twilight",
 ]
 
@@ -57,7 +56,6 @@ POPULAR_BOOK_WHERE_CLAUSES = [
     "LOWER(title) LIKE '%great gatsby%'",
     "LOWER(title) LIKE '%the hobbit%'",
     "LOWER(title) LIKE '%hunger games%'",
-    "LOWER(title) LIKE '%kill a mockingbird%'",
     "LOWER(title) LIKE '%twilight%'",
 ]
 
@@ -223,7 +221,7 @@ def match_canonical_book(raw_title: str):
     return None
 
 
-def get_popular_book_trends(start_year: int = 2021, end_year: int | None = None) -> pd.DataFrame:
+def get_popular_book_trends(start_year: int = 2023, end_year: int | None = None) -> pd.DataFrame:
     """
     Retrieve monthly checkouts across editions for TARGET_BOOKS without truncating
     later months in multi-year queries.
@@ -409,7 +407,7 @@ def get_figures():
     )
 
     latest_year = int(medium_data["checkoutyear"].max()) if not medium_data.empty else 2026
-    popular_book_data = get_popular_book_trends(start_year=2015, end_year=latest_year)
+    popular_book_data = get_popular_book_trends(start_year=2023, end_year=latest_year)
     fig_popular_books = build_popular_books_figure(popular_book_data)
 
     return fig_total, fig_category, fig_usage, fig_popular_books
