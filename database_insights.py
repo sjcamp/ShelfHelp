@@ -11,6 +11,7 @@ import requests
 # ---------------------------------------------------------------------------
 
 BASE_URL = "https://data.seattle.gov/resource/tmmm-ytt6.json"
+_SESSION = requests.Session()
 
 TARGET_BOOKS = [
     "Charlie and the Chocolate Factory",
@@ -73,11 +74,10 @@ def query_spl(params):
     """
     Execute a SoQL query against the Seattle Public Library dataset.
     """
-
-    response = requests.get(
+    response = _SESSION.get(
         BASE_URL,
         params=params,
-        timeout=120
+        timeout=120,
     )
 
     if response.status_code != 200:
