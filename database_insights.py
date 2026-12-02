@@ -223,7 +223,7 @@ def match_canonical_book(raw_title: str):
     return None
 
 
-def get_popular_book_trends(start_year: int = 2015, end_year: int | None = None) -> pd.DataFrame:
+def get_popular_book_trends(start_year: int = 2021, end_year: int | None = None) -> pd.DataFrame:
     """
     Retrieve monthly checkouts across editions for TARGET_BOOKS without truncating
     later months in multi-year queries.
