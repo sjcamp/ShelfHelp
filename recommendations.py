@@ -1,45 +1,86 @@
 """
-Book recommendations workflow (built step by step).
+Book recommendations for the ShelfHelp dashboard.
 
-Step 1: take the uploaded Goodreads CSV and drop the columns we don't need.
-Step 2: drop unrated / low-rated books and clean ISBN13 so it matches the
-        Seattle library data.
-Step 3: match each remaining book to the Seattle library data by ISBN and attach
-        the library's subjects, formats and publication year.
-Step 4: use the matched books to recommend other books from the Seattle library
-        based on subject overlap, medium overlap and publication year.
+How it works:
+  1. prepare_goodreads()  Clean the Goodreads CSV (drop extra columns, unrated and low-rated books).
+  2. match_library()      Look up your books in the Seattle library data by ISBN to get their
+                          subjects and formats.
+  3. build_profile()      Summarize your taste: common subjects, formats and publication years.
+  4. find_candidates()    Search the library for books that fit that taste (or a subject you pick).
+  5. recommend_books()    Score the candidates, remove books you've read, return the top 10.
+
+Speed: the library table has one row per title per month, so it is too big to search in one
+go. Every query covers a single month, and the months are searched at the same time.
 """
 import hashlib
 import json
 import re
+import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
+import requests
 
 from database_insights import query_spl
 
-# Step 1: columns to drop from the Goodreads export
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+# Cleaning the Goodreads file
 COLUMNS_TO_DROP = ["Book Id", "Date Read", "Read Count", "Owned Copies"]
+MIN_RATING = 2.5          # books rated below this (and unrated books) are dropped
+KEY_COLUMNS = ["Title", "Author", "ISBN13", "My Rating", "Original Publication Year", "Binding"]
 
-# Step 2: books rated below this (including unrated, which Goodreads stores as 0) are dropped
-MIN_RATING = 2.5
+# Recommendations
+MAX_YEAR_GAP = 10         # recommended books must be published within this many years of one of yours
+N_TOP_SUBJECTS = 10       # how many of your top subjects are searched
+CANDIDATE_LIMIT = 1500    # most books scored per month searched
+GENERIC_SUBJECTS = {      # too common to say anything about taste
+    "fiction", "large type books", "audiobooks", "electronic books",
+    "juvenile fiction", "juvenile literature", "english language",
+}
 
-# Columns we'll lean on most for the recommendations (used in later steps)
-KEY_COLUMNS = [
-    "Title",
-    "Author",
-    "ISBN13",
-    "My Rating",
-    "Original Publication Year",
-    "Binding",
-]
+# Subjects in the dropdown: name -> words to look for in a book's library subjects
+SUBJECT_CATEGORIES = {
+    "Romance": ["romance", "love stories", "man-woman relationships"],
+    "Fantasy": ["fantasy", "magic", "wizards", "dragons"],
+    "Historical Fiction": ["historical"],
+    "Mystery & Detective": ["mystery", "detective", "murder", "private investigators"],
+    "Thriller & Suspense": ["thriller", "suspense", "espionage", "spies"],
+    "Science Fiction": ["science fiction", "dystopia", "extraterrestrial", "time travel"],
+    "Horror": ["horror", "ghost", "vampires", "haunted"],
+    "Young Adult": ["young adult"],
+    "Contemporary & Family": ["domestic fiction", "family life", "friendship"],
+    "Biography & Memoir": ["biography", "autobiograph", "memoir"],
+    "Humor": ["humor", "satire", "comedy"],
+    "Graphic Novels": ["graphic novels", "comic"],
+    "Self-Help": ["self-help", "self-actualization", "conduct of life"],
+}
 
+# Speed
+ISBN_MONTHS = 12             # recent months searched for your books
+CANDIDATE_MONTHS = 2         # recent months searched for recommendations
+LATEST_PROBE_MONTHS = 8      # calendar months checked to find the newest month with data
+DATA_LAG_MONTHS = 2          # guess used only if none of those months has data
+MAX_WORKERS = 8              # queries run at the same time
+ISBNS_PER_QUERY = 40         # ISBNs per query (keeps the request short)
+ISBN_STAGE_BUDGET = 30       # seconds to wait for the ISBN lookups, then use what has finished
+CANDIDATE_STAGE_BUDGET = 30  # same for the recommendation search
+CACHE_DIR = Path(__file__).parent / ".cache"
+CACHE_TTL_SECONDS = 24 * 60 * 60   # saved API results are reused for a day
+
+
+# ---------------------------------------------------------------------------
+# Steps 1-2: clean the Goodreads file
+# ---------------------------------------------------------------------------
 
 def prepare_goodreads(df):
-    """Drop the unneeded columns from a Goodreads export and return a new DataFrame."""
+    """Drop extra columns and unrated/low-rated books, and clean the ISBN13 column."""
     missing = [c for c in KEY_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(
@@ -47,52 +88,22 @@ def prepare_goodreads(df):
         )
 
     df = df.drop(columns=COLUMNS_TO_DROP, errors="ignore")
-
-    # Step 2a: drop unrated (0) and low-rated books
     df = df[pd.to_numeric(df["My Rating"], errors="coerce") >= MIN_RATING]
-
-    # Step 2b: clean ISBN13 (Goodreads exports it as ="9781594744426")
     df = df.assign(ISBN13=clean_isbn(df["ISBN13"]))
-
     return df.reset_index(drop=True)
 
 
 def clean_isbn(series):
-    """Strip Goodreads' ="..." wrapper so only the digits remain (matches the Seattle ISBN format)."""
+    """Turn Goodreads' ="9781594744426" into 9781594744426."""
     return series.astype(str).str.replace(r'[^0-9Xx]', '', regex=True)
 
 
 # ---------------------------------------------------------------------------
-# Step 3: match the user's books to the Seattle library data by ISBN
+# Small helpers
 # ---------------------------------------------------------------------------
 
-# Speed: API responses are saved to disk for a day, so repeat visits (even after
-# restarting the app) don't hit the slow Seattle API again.
-CACHE_DIR = Path(__file__).parent / ".cache"
-CACHE_TTL_SECONDS = 24 * 60 * 60
-
-
-def cached_query(params):
-    """query_spl with a one-day on-disk cache keyed by the query parameters."""
-    key = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
-    path = CACHE_DIR / f"{key}.pkl"
-    if path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL_SECONDS:
-        try:
-            return pd.read_pickle(path)
-        except Exception:
-            pass  # corrupt cache file: just query again
-
-    df = query_spl(params)
-    try:
-        CACHE_DIR.mkdir(exist_ok=True)
-        df.to_pickle(path)
-    except Exception:
-        pass  # caching is best-effort
-    return df
-
-
 def isbn_tokens(raw):
-    """Split a library 'isbn' value into a set of clean 10/13-digit ISBNs."""
+    """All the 10- and 13-digit ISBNs in a text value."""
     tokens = set()
     for part in re.split(r"[,;\s]+", str(raw)):
         part = re.sub(r"[^0-9Xx]", "", part).upper()
@@ -102,54 +113,192 @@ def isbn_tokens(raw):
 
 
 def split_subjects(raw):
-    """Split a library 'subjects' string into a set of clean, lowercase subjects."""
+    """A library 'subjects' text -> set of lowercase subjects (keeps the part before ' -- ')."""
     if not isinstance(raw, str):
         return set()
     subjects = set()
     for part in re.split(r"[;,]", raw):
-        part = part.split(" -- ")[0].strip().lower()  # drop subdivisions like "-- Fiction"
+        part = part.split(" -- ")[0].strip().lower()
         if part:
             subjects.add(part)
     return subjects
 
 
 def extract_year(raw):
-    """Pull a 4-digit year out of values like '2013', '2013.' or 'c2013'."""
+    """'2013', '2013.' or 'c2013' -> 2013 (None if there is no year)."""
     match = re.search(r"(1[5-9]\d\d|20\d\d)", str(raw))
     return int(match.group(1)) if match else None
 
 
-def fetch_library_records(isbns, chunk_size=10, max_workers=6):
-    """
-    Query the Seattle data for every record whose isbn field contains one of the ISBNs.
-    The ISBNs are split into small chunks that are queried in parallel.
-    """
-    isbns = sorted(isbns)
-    chunks = [isbns[i:i + chunk_size] for i in range(0, len(isbns), chunk_size)]
+def normalize_title(title):
+    """'Twilight (The Twilight Saga, #1)' or 'Twilight / Stephenie Meyer.' -> 'twilight'."""
+    title = str(title).split(" / ")[0]
+    title = re.sub(r"\s*\(.*?\)\s*$", "", title)   # drop "(series info)"
+    title = title.split(":")[0]                       # drop subtitle
+    return re.sub(r"[^a-z0-9]", "", title.lower())
 
-    def query_chunk(chunk):
-        where = " OR ".join(f"isbn LIKE '%{isbn}%'" for isbn in chunk)
+
+def binding_to_materialtype(binding):
+    """Goodreads Binding -> library MaterialType (None if unknown)."""
+    b = str(binding).lower()
+    if "audio" in b or "audible" in b:
+        return "AUDIOBOOK"
+    if "kindle" in b or "ebook" in b or "e-book" in b or "nook" in b:
+        return "EBOOK"
+    if any(x in b for x in ("hardcover", "paperback", "mass market", "board book", "trade")):
+        return "BOOK"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Talking to the Seattle API
+# ---------------------------------------------------------------------------
+
+def cached_query(params, label="query", retries=3):
+    """Run a query, reusing a saved copy from the last day. Retries if the API is busy."""
+    key = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
+    path = CACHE_DIR / f"{key}.pkl"
+    if path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL_SECONDS:
+        try:
+            return pd.read_pickle(path)
+        except Exception:
+            pass  # unreadable cache file: query again
+
+    start = time.time()
+    for attempt in range(1, retries + 1):
+        try:
+            df = query_spl(params)
+            break
+        except requests.HTTPError as e:
+            busy = e.response is not None and e.response.status_code in (429, 503)
+            if not busy or attempt == retries:
+                raise
+            time.sleep(2 * attempt)
+    print(f"[ShelfHelp] {label}: {time.time() - start:.1f}s, {len(df)} rows")
+
+    try:
+        CACHE_DIR.mkdir(exist_ok=True)
+        df.to_pickle(path)
+    except Exception:
+        pass  # saving is optional
+    return df
+
+
+def run_with_budget(fn, tasks, budget, max_workers=MAX_WORKERS, label="queries"):
+    """
+    Run fn(task) for all tasks at the same time and wait up to `budget` seconds.
+    Slow ones are left running in the background (their results are saved for next time).
+    If nothing has finished by then, wait for the first result. Returns the finished results.
+    """
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    futures = [pool.submit(fn, task) for task in tasks]
+    done, pending = wait(futures, timeout=budget)
+
+    results, errors = [], []
+
+    def collect(finished):
+        for future in finished:
+            try:
+                results.append(future.result())
+            except Exception as e:
+                errors.append(e)
+
+    collect(done)
+    while not results and pending:
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        collect(done)
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    if not results:
+        raise errors[0] if errors else ValueError(f"No {label} finished.")
+    if pending:
+        print(f"[ShelfHelp] {label}: using {len(results)} of {len(futures)} queries "
+              f"({len(pending)} slow ones keep running in the background for next time)")
+    return results
+
+
+_latest_month = None
+_latest_lock = threading.Lock()
+
+
+def get_latest_month():
+    """
+    The newest (year, month) that has checkout data. The library publishes a few months
+    late, so the last few calendar months are checked with tiny queries at the same time.
+    """
+    global _latest_month
+    with _latest_lock:
+        if _latest_month is not None:
+            return _latest_month
+
+        this_month = date.today().year * 12 + date.today().month - 1
+        months = [(i // 12, i % 12 + 1) for i in range(this_month, this_month - LATEST_PROBE_MONTHS, -1)]
+
+        def has_data(ym):
+            year, month = ym
+            params = {
+                "$select": "checkoutyear, checkoutmonth",
+                "$where": f"checkoutyear={year} AND checkoutmonth={month}",
+                "$limit": 1,
+            }
+            return not cached_query(params, label=f"newest-month check {year}-{month:02d}").empty
+
+        with ThreadPoolExecutor(max_workers=len(months)) as pool:
+            found = [ym for ym, ok in zip(months, pool.map(has_data, months)) if ok]
+
+        if found:
+            _latest_month = max(found)
+        else:  # no data found: guess from the calendar
+            guess = this_month - DATA_LAG_MONTHS
+            _latest_month = (guess // 12, guess % 12 + 1)
+        return _latest_month
+
+
+def recent_months(count, shift=0):
+    """The `count` newest months with data, as (year, month). `shift` goes further back."""
+    year, month = get_latest_month()
+    newest = year * 12 + month - 1 - shift
+    return [((newest - i) // 12, (newest - i) % 12 + 1) for i in range(count)]
+
+
+# ---------------------------------------------------------------------------
+# Step 3: find your books in the library data (by ISBN)
+# ---------------------------------------------------------------------------
+
+def fetch_library_records(isbns, max_workers=MAX_WORKERS):
+    """Search recent months of library data for these ISBNs (one query per month, in parallel)."""
+    isbns = sorted(isbns)
+    isbn_groups = [isbns[i:i + ISBNS_PER_QUERY] for i in range(0, len(isbns), ISBNS_PER_QUERY)]
+
+    def query_month(task):
+        (year, month), group = task
+        isbn_filter = " OR ".join(f"isbn LIKE '%{isbn}%'" for isbn in group)
+        columns = "isbn, subjects, materialtype, publicationyear"
         params = {
-            "$select": "title, creator, isbn, subjects, materialtype, publicationyear",
-            "$where": where,
-            "$group": "title, creator, isbn, subjects, materialtype, publicationyear",
+            "$select": columns,
+            "$where": f"checkoutyear={year} AND checkoutmonth={month} AND ({isbn_filter})",
+            "$group": columns,
             "$limit": 5000,
         }
-        return cached_query(params)
+        return cached_query(params, label=f"ISBN lookup {year}-{month:02d}")
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        frames = [f for f in pool.map(query_chunk, chunks) if not f.empty]
+    # If the newest months are empty, try 3 months further back
+    for shift in (0, 3):
+        tasks = [(ym, group) for ym in recent_months(ISBN_MONTHS, shift) for group in isbn_groups]
+        results = run_with_budget(query_month, tasks, ISBN_STAGE_BUDGET, max_workers, label="ISBN lookups")
+        frames = [f for f in results if not f.empty]
+        if frames:
+            return pd.concat(frames, ignore_index=True).drop_duplicates()
 
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return pd.DataFrame()
 
 
 def match_library(df):
     """
-    Match each book to the Seattle library by ISBN (ISBN13 first, ISBN10 as a backup)
-    and add these columns:
-        Library Subjects, Library Formats, Library Pub Year, In Library Data
+    Add what the library knows about each book (matched by ISBN13, or the older ISBN):
+    Library Subjects, Library Formats, Library Pub Year, In Library Data.
     """
-    # ISBNs for each book (Goodreads ISBN13 and ISBN10; isbn_tokens strips the ="..." wrapper)
+    # Each book's ISBNs, and a lookup from ISBN -> book
     isbn_cols = [c for c in ("ISBN13", "ISBN") if c in df.columns]
     book_isbns = []
     for values in zip(*(df[c] for c in isbn_cols)):
@@ -158,16 +307,14 @@ def match_library(df):
             isbns |= isbn_tokens(value)
         book_isbns.append(isbns)
 
-    # Lookup table: ISBN -> which of your books have it (one pass instead of books x records)
     book_by_isbn = {}
     for i, isbns in enumerate(book_isbns):
         for isbn in isbns:
             book_by_isbn.setdefault(isbn, []).append(i)
 
-    all_isbns = set(book_by_isbn)
-    records = fetch_library_records(all_isbns) if all_isbns else pd.DataFrame()
+    records = fetch_library_records(set(book_by_isbn)) if book_by_isbn else pd.DataFrame()
 
-    # Collect library info per book
+    # Give each book the subjects, formats and years of every library record with its ISBN
     subjects = [set() for _ in range(len(df))]
     formats = [set() for _ in range(len(df))]
     years = [[] for _ in range(len(df))]
@@ -176,7 +323,7 @@ def match_library(df):
     if not records.empty:
         for rec in records.to_dict("records"):
             book_indexes = set()
-            for isbn in isbn_tokens(rec.get("isbn")):   # exact ISBN match
+            for isbn in isbn_tokens(rec.get("isbn")):
                 book_indexes.update(book_by_isbn.get(isbn, ()))
             if not book_indexes:
                 continue
@@ -201,77 +348,28 @@ def match_library(df):
 
 
 # ---------------------------------------------------------------------------
-# Step 4: recommend books from the Seattle library
+# Step 4: your taste profile
 # ---------------------------------------------------------------------------
-
-# Subjects too generic to say anything about taste. Edit freely.
-GENERIC_SUBJECTS = {
-    "fiction", "large type books", "audiobooks", "electronic books",
-    "juvenile fiction", "juvenile literature", "english language",
-}
-
-MAX_YEAR_GAP = 10      # a recommendation must be published within this many years of one of your books
-N_TOP_SUBJECTS = 10    # how many of your top subjects we search the library for
-CANDIDATE_LIMIT = 1500  # most-checked-out matching books to score (smaller = faster query)
-
-
-def get_latest_month():
-    """Find the latest checkout year and month in the Seattle data (from the notebook)."""
-    params = {
-        "$select": "checkoutyear, checkoutmonth",
-        "$order": "checkoutyear DESC, checkoutmonth DESC",
-        "$limit": 1
-    }
-    df = cached_query(params)
-    if df.empty:
-        raise ValueError("No checkout data returned.")
-    return int(df.iloc[0]["checkoutyear"]), int(df.iloc[0]["checkoutmonth"])
-
-
-def normalize_title(title):
-    """'Twilight (The Twilight Saga, #1)' or 'Twilight / Stephenie Meyer.' -> 'twilight'."""
-    title = str(title).split(" / ")[0]
-    title = re.sub(r"\s*\(.*?\)\s*$", "", title)   # drop series info in parentheses
-    title = title.split(":")[0]                       # drop subtitles
-    return re.sub(r"[^a-z0-9]", "", title.lower())
-
-
-def binding_to_materialtype(binding):
-    """Translate a Goodreads Binding into a Seattle MaterialType (None if unknown)."""
-    b = str(binding).lower()
-    if "audio" in b or "audible" in b:
-        return "AUDIOBOOK"
-    if "kindle" in b or "ebook" in b or "e-book" in b or "nook" in b:
-        return "EBOOK"
-    if any(x in b for x in ("hardcover", "paperback", "mass market", "board book", "trade")):
-        return "BOOK"
-    return None
-
 
 def build_profile(matched_df):
     """
-    Step 4a: build a taste profile from the books that were found in the library.
-      - subjects: how many of your books each library subject appears in
-      - formats:  how many of your books were each MaterialType (from Goodreads Binding,
-                  falling back to the library's formats if the binding is unrecognised)
-      - years:    publication years of your books
+    Summarize the books found in the library:
+      subjects - how many of your books have each subject
+      formats  - how many of your books are each format (from the Goodreads Binding)
+      years    - the publication years of your books
     """
     books = matched_df[matched_df["In Library Data"]]
 
     subjects, formats, years = Counter(), Counter(), []
     for _, row in books.iterrows():
-        # Subjects (each book counts once per subject)
-        book_subjects = {x for x in str(row["Library Subjects"]).split("; ") if x} - GENERIC_SUBJECTS
-        subjects.update(book_subjects)
+        subjects.update({x for x in str(row["Library Subjects"]).split("; ") if x} - GENERIC_SUBJECTS)
 
-        # Medium
         material = binding_to_materialtype(row["Binding"])
         if material:
             formats[material] += 1
-        else:
+        else:  # unknown binding: use the formats the library lists
             formats.update({x for x in str(row["Library Formats"]).split("; ") if x})
 
-        # Publication year (Goodreads' original year is the most reliable)
         year = pd.to_numeric(row["Original Publication Year"], errors="coerce")
         if pd.isna(year):
             year = row["Library Pub Year"]
@@ -281,90 +379,112 @@ def build_profile(matched_df):
     return {"n_books": len(books), "subjects": subjects, "formats": formats, "years": years}
 
 
-def find_candidates(profile, latest_year=None):
+# ---------------------------------------------------------------------------
+# Step 5: find candidates, score them, return the best
+# ---------------------------------------------------------------------------
+
+def find_candidates(profile, latest_year=None, category=None):
     """
-    Step 4b: search the Seattle library for books that share your top subjects and
-    come in one of your formats. Only recent checkouts are searched, which keeps the
-    query fast and the books current.
+    Search recent library checkouts for books to recommend.
+      - No category: books sharing your top subjects.
+      - With a category: books about that subject.
+    Only your formats are searched. Checkouts are added up per book across the months.
+    (latest_year is unused; kept so older calls still work.)
     """
-    top_subjects = [s for s, _ in profile["subjects"].most_common(N_TOP_SUBJECTS)]
+    keywords = SUBJECT_CATEGORIES.get(category)
+    search_terms = keywords or [s for s, _ in profile["subjects"].most_common(N_TOP_SUBJECTS)]
     formats = list(profile["formats"])
-    if not top_subjects or not formats:
+    if not search_terms or (not formats and not keywords):
         return pd.DataFrame()
 
-    if latest_year is None:
-        latest_year, _ = get_latest_month()
-
     subject_filter = " OR ".join(
-        "upper(subjects) LIKE '%{}%'".format(s.upper().replace("'", "''")) for s in top_subjects
+        "upper(subjects) LIKE '%{}%'".format(t.upper().replace("'", "''")) for t in search_terms
     )
-    format_filter = ", ".join("'{}'".format(f.upper()) for f in formats)
+    format_filter = ""
+    if formats:
+        format_filter = " AND materialtype IN ({})".format(", ".join("'{}'".format(f.upper()) for f in formats))
+    columns = ["title", "creator", "subjects", "materialtype", "publicationyear"]
 
-    params = {
-        "$select": "title, creator, subjects, materialtype, publicationyear, SUM(checkouts) AS total_checkouts",
-        "$where": f"({subject_filter}) AND materialtype IN ({format_filter}) AND checkoutyear >= {latest_year - 1}",
-        "$group": "title, creator, subjects, materialtype, publicationyear",
-        "$order": "total_checkouts DESC",
-        "$limit": CANDIDATE_LIMIT,
-    }
-    candidates = cached_query(params)
-    if not candidates.empty:
-        candidates["total_checkouts"] = pd.to_numeric(candidates["total_checkouts"])
-    return candidates
+    def query_month(ym):
+        year, month = ym
+        params = {
+            "$select": ", ".join(columns) + ", SUM(checkouts) AS total_checkouts",
+            "$where": f"checkoutyear={year} AND checkoutmonth={month} AND ({subject_filter}){format_filter}",
+            "$group": ", ".join(columns),
+            "$order": "total_checkouts DESC",
+            "$limit": CANDIDATE_LIMIT,
+        }
+        return cached_query(params, label=f"candidate search {year}-{month:02d}")
+
+    # If the newest months are empty, try further back
+    for shift in (0, 3, 6):
+        results = run_with_budget(
+            query_month, recent_months(CANDIDATE_MONTHS, shift),
+            CANDIDATE_STAGE_BUDGET, CANDIDATE_MONTHS, label="candidate searches",
+        )
+        frames = [f for f in results if not f.empty]
+        if frames:
+            candidates = pd.concat(frames, ignore_index=True)
+            candidates["total_checkouts"] = pd.to_numeric(candidates["total_checkouts"])
+            return (
+                candidates.groupby(columns, as_index=False, dropna=False)["total_checkouts"].sum()
+                .sort_values("total_checkouts", ascending=False)
+                .head(CANDIDATE_LIMIT)
+                .reset_index(drop=True)
+            )
+
+    return pd.DataFrame()
 
 
-def recommend_books(matched_df, all_books_df, top_n=10, latest_year=None):
+def recommend_books(matched_df, all_books_df, top_n=10, latest_year=None, category=None):
     """
-    Step 4c: score the candidates and return the best ones.
+    Return (recommendations, profile).
 
     Score = subject score + medium score
-      subject score: for each subject a candidate shares with you, add the fraction of
-                     your books that have that subject (so common tastes count more)
-      medium score:  the fraction of your books that are in the candidate's format
-    Candidates must also be published within MAX_YEAR_GAP years of one of your books,
-    and books already in your Goodreads export are removed.
-
-    Returns (recommendations DataFrame, profile dict).
+      subject score: for each subject shared with your books, add the share of your books that have it
+      medium score:  the share of your books that are in the candidate's format
+    Kept: books published within MAX_YEAR_GAP years of one of yours, and not already in your export.
+    Without a category a book must share a subject with you; with one, it may share none.
+    (latest_year is unused; kept so older calls still work.)
     """
     profile = build_profile(matched_df)
-    candidates = find_candidates(profile, latest_year)
+    keywords = SUBJECT_CATEGORIES.get(category)
+    candidates = find_candidates(profile, latest_year, category)
     if candidates.empty:
         return pd.DataFrame(), profile
 
-    n = profile["n_books"]
+    n = max(profile["n_books"], 1)
 
-    # Publication year: keep books within MAX_YEAR_GAP years of any of your books
+    # Publication year
     candidates["year"] = candidates["publicationyear"].apply(extract_year)
     candidates = candidates[candidates["year"].notna()]
     if profile["years"]:
-        # every year within MAX_YEAR_GAP of one of your books, worked out once
-        allowed_years = {
-            y for my in profile["years"] for y in range(my - MAX_YEAR_GAP, my + MAX_YEAR_GAP + 1)
-        }
+        allowed_years = {y for my in profile["years"] for y in range(my - MAX_YEAR_GAP, my + MAX_YEAR_GAP + 1)}
         candidates = candidates[candidates["year"].isin(allowed_years)]
 
-    # Subject overlap
+    # Subject overlap (and, with a category, the subjects that matched it)
     def subject_overlap(raw):
-        shared = split_subjects(raw) & set(profile["subjects"])
-        return sum(profile["subjects"][x] / n for x in shared), ", ".join(sorted(shared))
+        subjects = split_subjects(raw)
+        shared = subjects & set(profile["subjects"])
+        in_category = {s for s in subjects if any(k in s for k in keywords)} if keywords else set()
+        return sum(profile["subjects"][x] / n for x in shared), ", ".join(sorted(shared | in_category))
 
     overlap = candidates["subjects"].apply(subject_overlap)
     candidates["subject_score"] = [o[0] for o in overlap]
     candidates["matched_subjects"] = [o[1] for o in overlap]
-    candidates = candidates[candidates["subject_score"] > 0]
+    if not keywords:
+        candidates = candidates[candidates["subject_score"] > 0]
 
-    # Medium overlap
-    candidates["medium_score"] = candidates["materialtype"].apply(
-        lambda m: profile["formats"].get(m, 0) / n
-    )
+    # Medium overlap and total score
+    candidates["medium_score"] = candidates["materialtype"].apply(lambda m: profile["formats"].get(m, 0) / n)
     candidates["score"] = candidates["subject_score"] + candidates["medium_score"]
 
-    # Remove books you already have in your export
+    # Remove books already in your export
     already_have = {normalize_title(t) for t in all_books_df["Title"]}
     candidates["main_title"] = candidates["title"].str.split(" / ").str[0].str.rstrip(" ./")
     candidates = candidates[~candidates["main_title"].apply(normalize_title).isin(already_have)]
 
-    # One row per title + format; best score first, popularity breaks ties
+    # One row per title + format; best score first, most checkouts breaks ties
     candidates["key"] = candidates["main_title"].apply(normalize_title) + "|" + candidates["materialtype"]
     candidates = (
         candidates.sort_values(["score", "total_checkouts"], ascending=False)
@@ -387,30 +507,22 @@ def recommend_books(matched_df, all_books_df, top_n=10, latest_year=None):
 
 
 # ---------------------------------------------------------------------------
-# Run the whole workflow (this is what the dashboard calls)
+# All steps together
 # ---------------------------------------------------------------------------
 
-_result_cache = {}  # {hash of the uploaded file: (matched books, recommendations, profile)}
+_result_cache = {}  # upload -> (matched books, recommendations, profile), so each upload runs once
 
 
 def get_recommendations(original_df):
-    """
-    Prepare the upload, match it to the library, and recommend books.
-    Returns (matched books DataFrame, recommendations DataFrame, profile dict).
-
-    Speed-ups:
-      - the same upload is only ever processed once per app session
-      - the "latest checkout year" lookup runs while the ISBN lookups are running
-      - API responses are cached on disk (see cached_query)
-    """
+    """Run every step for an uploaded Goodreads file. Returns (matched books, recommendations, profile)."""
     key = hashlib.md5(original_df.to_json().encode()).hexdigest()
     if key in _result_cache:
         return _result_cache[key]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        latest_future = pool.submit(get_latest_month)
-        matched = match_library(prepare_goodreads(original_df))
-        recs, profile = recommend_books(matched, original_df, latest_year=latest_future.result()[0])
+    start = time.time()
+    matched = match_library(prepare_goodreads(original_df))
+    recs, profile = recommend_books(matched, original_df)
+    print(f"[ShelfHelp] recommendations ready in {time.time() - start:.1f}s")
 
     _result_cache[key] = (matched, recs, profile)
     return _result_cache[key]

@@ -18,6 +18,7 @@ import database_insights as di
 from database_insights import get_figures
 from recommendations import (
     KEY_COLUMNS,
+    SUBJECT_CATEGORIES,
     get_latest_month,
     match_library,
     prepare_goodreads,
@@ -129,6 +130,9 @@ app.index_string = (
         .text-link { color: var(--green); font-weight: 700; }
         .error { color: #9B2C1F; font-weight: 700; }
         .profile p { margin: 4px 0; max-width: 75ch; }
+        .filter-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 4px 0 14px; }
+        .filter-row label { font-weight: 700; }
+        .note { margin: 0 0 10px; color: var(--bark); font-size: 0.95rem; }
 
         .job-status { margin: -10px 0 22px; font-size: 0.9rem; color: var(--bark); }
         .job-status .job-item { display: inline-block; margin-right: 18px; }
@@ -219,17 +223,10 @@ def style_figure(fig):
 
 
 # ---------------------------------------------------------------------------
-# Speed: do the slow work in the background, as soon as possible
-#
-#   * Database Insights doesn't depend on your upload, so it starts loading when the
-#     app starts. Its queries run side by side instead of one after another, and the
-#     raw results are saved to disk for a day (.insights-cache folder).
-#   * Book Recommendations starts the moment a file is uploaded (not when you open
-#     the tab), and only looks up your MAX_PROFILE_BOOKS highest-rated books.
-#   * Pages show progress and fill in by themselves when ready, so there is no need
-#     to click between tabs to get anything to load.
-#
-# database_insights.py, recommendations.py and taste_comparison.py are not modified.
+# Background loading (so pages are ready without clicking between tabs)
+#   - Database Insights starts loading when the app starts (it doesn't need your upload).
+#   - Taste Comparison and Recommendations start the moment you upload a file.
+#   - Each page shows progress and fills in by itself when ready.
 # ---------------------------------------------------------------------------
 MAX_PROFILE_BOOKS = 20          # how many of your highest-rated books are looked up
 POPULAR_START_YEAR = 2023       # first year of the "popular books" chart
@@ -352,6 +349,7 @@ class Job:
         self.error = None
         self.started = time.time()
         self.finished = None
+        self.shown = False        # True once the finished page has been drawn in the browser
 
     def set_stage(self, text):
         self.stage = text
@@ -456,6 +454,11 @@ def loading_box(job, what):
             ),
         ],
     )
+
+
+def already_shown(trigger, job):
+    """A poll tick should not redraw a finished page (it would reset dropdowns and graphs)."""
+    return trigger == "poll" and job.status != "running" and job.shown
 
 
 def _trigger():
@@ -585,6 +588,51 @@ def update_status(_n, stored, _pathname):
     return items, not still_running
 
 
+SUBJECT_OPTIONS = [{"label": "Any subject (a variety)", "value": "any"}] + [
+    {"label": name, "value": name} for name in SUBJECT_CATEGORIES
+]
+CATEGORY_RESULTS = {}  # (upload, subject) -> recommendations, so picking a subject twice is instant
+
+
+def recs_table(recs, category):
+    if recs.empty:
+        what = f"{category} " if category and category != "any" else ""
+        return html.P(f"No {what}recommendations found. Try another subject.")
+    table = dash_table.DataTable(
+        data=recs.to_dict("records"),
+        columns=[{"name": c, "id": c} for c in recs.columns],
+        **TABLE_STYLE,
+    )
+    if category and category != "any":
+        note = f"{category} books, ranked by how well they fit your taste."
+        return html.Div([html.P(note, className="note"), table])
+    return table
+
+
+@app.callback(
+    Output("recs-table", "children"),
+    Input("subject-filter", "value"),
+    State("data-store", "data"),
+)
+def show_recommendations(category, stored):
+    """Fill the recommendations table: the variety already computed, or a search for one subject."""
+    job = JOBS.get(recs_job_name(stored)) if stored else None
+    if job is None or job.status != "done":
+        raise PreventUpdate
+    matched, recs, _profile = job.result
+
+    if category and category != "any":
+        key = (upload_hash(stored), category)
+        if key not in CATEGORY_RESULTS:
+            try:
+                original = pd.read_json(io.StringIO(stored["df"]), orient="split")
+                CATEGORY_RESULTS[key] = recommend_books(matched, original, category=category)[0]
+            except Exception as e:
+                return html.Div(f"Could not get {category} recommendations: {e}", className="error")
+        recs = CATEGORY_RESULTS[key]
+    return recs_table(recs, category)
+
+
 POLLED_PAGES = ("/database-insights", "/book-taste-comparison", "/book-recommendations")
 
 
@@ -603,6 +651,10 @@ def render_page(pathname, stored, _n_intervals):
 
     if pathname == "/database-insights":
         job = ensure_insights_job(retry_failed=trigger != "poll")
+        if already_shown(trigger, job):
+            raise PreventUpdate
+        if job.status != "running":
+            job.shown = True
         if job.status == "error":
             return html.Div(
                 [
@@ -632,6 +684,10 @@ def render_page(pathname, stored, _n_intervals):
                 ]
             )
         job = ensure_taste_job(stored, retry_failed=trigger != "poll")
+        if already_shown(trigger, job):
+            raise PreventUpdate
+        if job.status != "running":
+            job.shown = True
         if job.status == "error":
             return html.Div(
                 [
@@ -702,6 +758,10 @@ def render_page(pathname, stored, _n_intervals):
                 ]
             )
         job = ensure_recs_job(stored, retry_failed=trigger != "poll")
+        if already_shown(trigger, job):
+            raise PreventUpdate
+        if job.status != "running":
+            job.shown = True
         if job.status == "error":
             return html.Div(
                 [
@@ -715,7 +775,7 @@ def render_page(pathname, stored, _n_intervals):
         if job.status == "running":
             return html.Div([html.H2(PAGES[pathname]), loading_box(job, "Book Recommendations")])
 
-        df, recs, profile = job.result
+        df, _recs, profile = job.result
 
         # Taste profile summary
         top_subjects = ", ".join(f"{s} ({c})" for s, c in profile["subjects"].most_common(10))
@@ -734,15 +794,6 @@ def render_page(pathname, stored, _n_intervals):
             ],
         )
 
-        if recs.empty:
-            recs_section = html.P("No recommendations found.")
-        else:
-            recs_section = dash_table.DataTable(
-                data=recs.to_dict("records"),
-                columns=[{"name": c, "id": c} for c in recs.columns],
-                **TABLE_STYLE,
-            )
-
         shown = KEY_COLUMNS + ["Library Subjects", "Library Formats", "Library Pub Year", "In Library Data"]
         matched_df = df[shown].astype({"In Library Data": str})
 
@@ -752,7 +803,20 @@ def render_page(pathname, stored, _n_intervals):
                 html.H3("Your taste profile"),
                 profile_box,
                 html.H3("Recommendations"),
-                recs_section,
+                html.Div(
+                    className="filter-row",
+                    children=[
+                        html.Label("Subject", htmlFor="subject-filter"),
+                        dcc.Dropdown(
+                            id="subject-filter",
+                            options=SUBJECT_OPTIONS,
+                            value="any",
+                            clearable=False,
+                            style={"minWidth": "280px"},
+                        ),
+                    ],
+                ),
+                dcc.Loading(html.Div(id="recs-table"), type="default", color=GREEN, delay_show=600),
                 html.H3("Your books matched to the library"),
                 dash_table.DataTable(
                     data=matched_df.to_dict("records"),
