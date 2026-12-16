@@ -8,7 +8,7 @@ Created for DATA 440, ShelfHelp is a web app that allows users to compare their 
 - **Book Taste Comparison:** Lets users compare their Goodreads reading history against the library's monthly top 20 most popular books.
 - **Book Recommendations:** Generates personalized book recommendations based on a user's positively rated Goodreads books, with the ability to filter recommendations by subject.
 
-## Getting Started
+## Quickstart Guide
 
 ### Exporting Your Goodreads library
 1. If you do not already have one, create an account on goodreads.com and rate some books
@@ -28,7 +28,7 @@ Created for DATA 440, ShelfHelp is a web app that allows users to compare their 
 ## Data Sources
 
 - Goodreads. Personal Goodreads Data Export. 
-- Seattle Public Library. “Checkouts by Title.” Seattle Open Data, 06 September, 2026 Update. https://data.seattle.gov/Community-and-Culture/Checkouts-by-Title/tmmm-ytt6/about_data
+- Seattle Public Library. “Checkouts by Title.” Seattle Open Data, 2026 Update. https://data.seattle.gov/Community-and-Culture/Checkouts-by-Title/tmmm-ytt6/about_data
 
 ## Authors
 
