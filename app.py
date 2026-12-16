@@ -718,19 +718,50 @@ def render_page(pathname, stored, _n_intervals):
                 html.P(f"Ready in {format_seconds(job)} (counted from when you uploaded your file)."),
             ],
         )
-
         matched_df = result["matched_books"]
+
         if matched_df.empty:
-            matched_section = html.P("No matches found between your rated books and the top 20.")
+            matched_section = html.P(
+                "No matches found between your rated books and the top 20."
+            )
         else:
+            matched_display = (
+                matched_df[
+                    ["title", "creator", "total_checkouts", "My Rating"]
+                ]
+                .rename(
+                    columns={
+                        "title": "Title",
+                        "creator": "Author",
+                        "total_checkouts": "Checkouts this Month",
+                        "My Rating": "Your Rating",
+                    }
+                )
+            )
+
             matched_section = dash_table.DataTable(
-                data=matched_df.to_dict("records"),
-                columns=[{"name": c, "id": c} for c in matched_df.columns],
+                data=matched_display.to_dict("records"),
+                columns=[
+                    {"name": c, "id": c}
+                    for c in matched_display.columns
+                ],
                 page_size=10,
                 **TABLE_STYLE,
             )
 
-        top_20_df = result["top_20_table"].astype({"in_user_goodreads": str})
+        top_20_df = (
+            result["top_20_table"][
+                ["title", "creator", "total_checkouts", "rank"]
+            ]
+            .rename(
+                columns={
+                    "title": "Title",
+                    "creator": "Author",
+                    "total_checkouts": "Checkouts this Month",
+                    "rank": "Popularity Rank",
+                }
+            )
+        )
 
         return html.Div(
             [
@@ -742,13 +773,16 @@ def render_page(pathname, stored, _n_intervals):
                 html.H3("Top 20 Seattle library books"),
                 dash_table.DataTable(
                     data=top_20_df.to_dict("records"),
-                    columns=[{"name": c, "id": c} for c in top_20_df.columns],
+                    columns=[
+                        {"name": c, "id": c}
+                        for c in top_20_df.columns
+                    ],
                     page_size=20,
                     **TABLE_STYLE,
                 ),
             ]
         )
-    
+
     if pathname == "/book-recommendations":
         if not stored:
             return html.Div(
