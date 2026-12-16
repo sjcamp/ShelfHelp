@@ -30,6 +30,9 @@ def get_latest_month():
     return year, month
 
 def normalize_title(title: str) -> str:
+    '''
+    Removes extra words and punctuation in titles so they can be compared between datasets
+    '''
     if not isinstance(title, str):
         return ""
     text = unicodedata.normalize("NFKC", title).lower()
@@ -53,6 +56,9 @@ def normalize_title(title: str) -> str:
 
 
 def normalize_creator(creator: str) -> str:
+    '''
+    Removes unnecessary information from author name and converts to first middle last format
+    '''
     if not isinstance(creator, str):
         return ""
     text = unicodedata.normalize("NFKC", creator).lower().strip()
@@ -70,8 +76,7 @@ def normalize_creator(creator: str) -> str:
 
 def get_top_20_books():
     """
-    Retrieve the top 20 most checked-out books
-    for the latest available month, combining editions/formats.
+    Retrieves the top 20 most checked-out books for the latest available month, combining editions/formats.
     """
     year, month = get_latest_month()
 
@@ -119,7 +124,7 @@ def compare_goodreads_to_top_20(
     min_rating: float = 0,
 ) -> dict:
     """
-    Compare a user's Goodreads library against the Top 20 Seattle library books
+    Compares a user's Goodreads library against the Top 20 Seattle library books
     for the latest month using normalized (title, creator) keys.
     """
     if top_20_df is None:

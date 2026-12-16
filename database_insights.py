@@ -21,7 +21,6 @@ TARGET_BOOKS = [
 ]
 
 BLOCKED_SUBTITLE_WORDS = {
-    "zombies",
     "mashup",
     "parody",
     "guide",
@@ -30,16 +29,8 @@ BLOCKED_SUBTITLE_WORDS = {
     "companion",
     "workbook",
     "coloring",
-    "box set",
-    "boxed set",
     "collection",
-    "omnibus",
-    "trilogy",
-    "series",
-    "book 1",
-    "book one",
-    "vol.",
-    "volume",
+    "omnibus"
 }
 
 POPULAR_BOOK_WHERE_CLAUSES = [
@@ -53,7 +44,6 @@ POPULAR_BOOK_WHERE_CLAUSES = [
     "LOWER(title) LIKE '%hunger games%'",
     "LOWER(title) LIKE '%twilight%'",
 ]
-
 
 def query_spl(params):
     """
@@ -76,8 +66,7 @@ def query_spl(params):
 
 def get_medium_trends():
     """
-    Retrieve monthly checkout totals by material type
-    and physical/digital classification.
+    Retrieve monthly checkout totals by material type and physical/digital classification.
     """
 
     params = {
@@ -158,6 +147,7 @@ def categorize_medium(material):
     else:
         return "Other Materials"
 
+#Functions below work to recognize and combine multiple entries of target books to find their popularity over times
 
 def _clean_text(text: str) -> str:
     if not isinstance(text, str):
