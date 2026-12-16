@@ -1,14 +1,9 @@
 from functools import lru_cache
 import re
 import unicodedata
-
 import pandas as pd
 import plotly.express as px
 import requests
-
-# ---------------------------------------------------------------------------
-# Code from the notebook (unchanged)
-# ---------------------------------------------------------------------------
 
 BASE_URL = "https://data.seattle.gov/resource/tmmm-ytt6.json"
 _SESSION = requests.Session()
@@ -336,12 +331,6 @@ def build_popular_books_figure(monthly_df: pd.DataFrame):
     )
     return fig
 
-
-# ---------------------------------------------------------------------------
-# Dashboard glue: the notebook's plotting code, returning figures instead of
-# calling fig.show(). Results are cached so the (slow) API call only happens
-# the first time the page is opened.
-# ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=1)
 def get_figures():

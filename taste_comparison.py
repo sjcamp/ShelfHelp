@@ -120,7 +120,7 @@ def compare_goodreads_to_top_20(
 ) -> dict:
     """
     Compare a user's Goodreads library against the Top 20 Seattle library books
-    for the latest month using normalized (title, creator) keys—no extra ISBN API calls.
+    for the latest month using normalized (title, creator) keys.
     """
     if top_20_df is None:
         top_20_df, year, month = get_top_20_books()

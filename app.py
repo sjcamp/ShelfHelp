@@ -337,7 +337,7 @@ def compute_recommendations(df_json, set_stage):
 def compute_taste_comparison(df_json, set_stage):
     set_stage("Comparing your books to this month's top 20")
     original = pd.read_json(io.StringIO(df_json), orient="split")
-    return compare_goodreads_to_top_20(prepare_goodreads(original))
+    return compare_goodreads_to_top_20(original)
 
 
 # --- Tiny background-job manager ---
